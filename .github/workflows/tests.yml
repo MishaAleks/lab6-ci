@@ -1,0 +1,171 @@
+name: Run tests
+
+on:
+  push:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/tests.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/tests.yml"
+
+jobs:
+  # Лінтинг і тести виконуються ПАРАЛЕЛЬНО (між ними немає needs)
+  lint:
+    name: Lint (flake8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install flake8
+      - run: flake8 src tests
+
+  test:
+    name: Unit tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false          # одна впала -> інші версії продовжують працювати
+      matrix:
+        python-version: ["3.9", "3.10", "3.11"]   # у лапках, інакше 3.10 стане 3.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests with coverage (threshold 80%)
+        run: >
+          pytest -q --ignore=tests/integration
+          --cov=src --cov-report=term-missing --cov-report=xml
+          --cov-fail-under=80
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.python-version }}
+          path: coverage.xml
+
+  integration:
+    name: Integration test (Docker + Flask)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Build image
+        run: docker build -t calc-app -f src/Dockerfile .
+      - name: Start container
+        run: docker run -d --name calc -p 5000:5000 calc-app
+      - name: Wait for service
+        run: |
+          for i in $(seq 1 20); do
+            curl -fs http://localhost:5000/health && exit 0
+            sleep 1
+          done
+          docker logs calc
+          exit 1
+      - name: Run integration tests
+        run: pytest tests/integration -q
+      - name: Container logs
+        if: always()
+        run: docker logs calc
+
+  badge:
+    name: Coverage badge
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-3.11
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install "genbadge[coverage]"
+      - run: genbadge coverage -i coverage.xml -o coverage-badge.svg
+      - name: Publish badge to "badges" branch
+        run: |
+          mkdir /tmp/badges && cp coverage-badge.svg /tmp/badges/
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan badges
+          git rm -rf . -q
+          cp /tmp/badges/coverage-badge.svg .
+          git add coverage-badge.svg
+          git commit -m "Update coverage badge"
+          git push --force origin badges
+
+  pr-comment:
+    name: Comment on pull request
+    needs: [lint, test, integration]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: coverage-3.11
+      - name: Read coverage
+        id: cov
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import xml.etree.ElementTree as ET
+          if os.path.exists("coverage.xml"):
+              rate = float(ET.parse("coverage.xml").getroot().get("line-rate"))
+              print(f"percent={rate * 100:.1f}%")
+          else:
+              print("percent=n/a")
+          PY
+      - uses: actions/github-script@v7
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          COVERAGE: ${{ steps.cov.outputs.percent }}
+        with:
+          script: |
+            const icon = (r) => (r === 'success' ? '✅' : '❌');
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const marker = '<!-- ci-report -->';
+            const body = [
+              marker,
+              '### CI результати',
+              '| Перевірка | Статус |',
+              '|---|---|',
+              `| flake8 | ${icon(process.env.LINT)} ${process.env.LINT} |`,
+              `| Юніт-тести (3.9/3.10/3.11) | ${icon(process.env.TEST)} ${process.env.TEST} |`,
+              `| Інтеграційні (Docker) | ${icon(process.env.INTEGRATION)} ${process.env.INTEGRATION} |`,
+              `| Покриття коду | ${process.env.COVERAGE} |`,
+              '',
+              `[Відкрити запуск](${runUrl})`,
+            ].join('\n');
+            const { data: comments } = await github.rest.issues.listComments({
+              ...context.repo, issue_number: context.issue.number,
+            });
+            const old = comments.find((c) => c.body.includes(marker));
+            if (old) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
