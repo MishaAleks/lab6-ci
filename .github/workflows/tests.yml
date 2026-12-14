@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false          # одна впала -> інші версії продовжують працювати
       matrix:
-        python-version: ["3.9", "3.10", "3.11"]   # у лапках, інакше 3.10 стане 3.1
+        python-version: ["3.10", "3.11", "3.12"]   # у лапках, інакше 3.10 стане 3.1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
